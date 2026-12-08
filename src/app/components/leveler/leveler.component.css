@@ -1,9 +1,132 @@
 :host {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  min-height: 100%;
+  padding: max(12px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
 }
 
-.leveler-info {
+.vials {
+  display: block;
+  aspect-ratio: 1;
+  /* Fit both portrait phones and landscape tablets without scrolling. */
+  width: min(100%, 60vh, 560px);
+  touch-action: manipulation;
+}
+
+.readout {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  width: min(100%, 560px);
+  margin: 0;
+}
+
+.readout.inactive {
+  opacity: 0.5;
+}
+
+.axis {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #2c2c2c;
+  border-left: 4px solid #e53935;
+}
+
+.axis.level {
+  border-left-color: #43a047;
+}
+
+dt {
+  font-size: 0.875rem;
+  color: #bbb;
+}
+
+dd {
+  margin: 0;
   display: flex;
-  justify-content: space-between;
-  padding: 0px 8px;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.angle {
+  font-size: 1.75rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.slope {
+  color: #bbb;
+  font-variant-numeric: tabular-nums;
+}
+
+.status {
+  min-height: 1.5em;
+  margin: 0;
+  text-align: center;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+}
+
+.level-badge {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: #b71c1c;
+  color: #fff;
+}
+
+.level-badge.level {
+  background: #2e7d32;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+button {
+  min-height: 48px;
+  min-width: 120px;
+  padding: 0 20px;
+  border: 1px solid #666;
+  border-radius: 8px;
+  background: #333;
+  color: #eee;
+  font: inherit;
+  font-size: 1rem;
+  cursor: pointer;
+}
+
+button.primary {
+  background: #1565c0;
+  border-color: #1565c0;
+  color: #fff;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+button:focus-visible {
+  outline: 3px solid #90caf9;
+  outline-offset: 2px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

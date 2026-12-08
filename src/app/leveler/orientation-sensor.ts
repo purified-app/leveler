@@ -39,7 +39,6 @@ export class OrientationSensor {
   readonly status = this.statusSignal.asReadonly();
 
   private listener: ((sample: OrientationSample) => void) | null = null;
-  private listening = false;
   private timeoutId: ReturnType<typeof setTimeout> | undefined;
 
   private readonly handleEvent = (event: DeviceOrientationEvent) => {
@@ -60,74 +59,84 @@ export class OrientationSensor {
   };
 
   /**
-   * Starts delivering samples to `listener`. On browsers that require an
-   * explicit permission, access is attempted silently (it succeeds when it was
-   * granted earlier in the session); otherwise the status becomes
-   * `needs-permission` and {@link requestPermission} must be called from a
-   * user gesture.
+   * Starts delivering samples to `listener`.
+   *
+   * The event listener is always attached, so any browser that delivers data
+   * becomes `active` regardless of what its permission API claims. On
+   * browsers with a permission API (iOS Safari, recent Chrome) access is first
+   * attempted silently, which succeeds when it was granted before; otherwise
+   * the status becomes `needs-permission` and {@link requestPermission} must
+   * be called from a user gesture. Only that explicit request can result in
+   * `denied`, because a silent request is rejected for lack of a gesture.
    */
   async connect(listener: (sample: OrientationSample) => void): Promise<void> {
     this.listener = listener;
     const api = this.api();
-    if (!api) {
+    if (!api || !this.window) {
       this.statusSignal.set('unavailable');
       return;
     }
+    this.window.addEventListener('deviceorientation', this.handleEvent);
     if (typeof api.requestPermission !== 'function') {
-      this.listen();
+      this.waitForData();
       return;
     }
+    let state: PermissionState | 'error';
     try {
-      const state = await api.requestPermission();
-      if (state === 'granted') {
-        this.listen();
-      } else {
-        this.statusSignal.set(state === 'denied' ? 'denied' : 'needs-permission');
-      }
+      state = await api.requestPermission();
     } catch {
-      // Safari rejects when not called from a user gesture.
-      this.statusSignal.set('needs-permission');
+      state = 'error';
+    }
+    if (state === 'granted') {
+      this.waitForData();
+    } else {
+      this.setUnlessActive('needs-permission');
     }
   }
 
   /** Must be called from a user gesture (click/tap handler). */
   async requestPermission(): Promise<void> {
-    const request = this.api()?.requestPermission;
-    if (typeof request !== 'function') {
-      this.listen();
-      return;
-    }
-    try {
-      const state = await request.call(this.api());
-      if (state === 'granted') {
-        this.listen();
-      } else {
-        this.statusSignal.set('denied');
+    const api = this.api();
+    let state: PermissionState | 'error' = 'granted';
+    if (typeof api?.requestPermission === 'function') {
+      try {
+        state = await api.requestPermission();
+      } catch {
+        state = 'error';
       }
-    } catch {
-      this.statusSignal.set('denied');
+    }
+    if (state === 'granted') {
+      this.waitForData();
+    } else {
+      this.setUnlessActive('denied');
     }
   }
 
   disconnect(): void {
     clearTimeout(this.timeoutId);
     this.window?.removeEventListener('deviceorientation', this.handleEvent);
-    this.listening = false;
     this.listener = null;
   }
 
-  private listen(): void {
-    if (this.listening || !this.window) {
+  /** Reports a missing sensor if no data arrives within the timeout. */
+  private waitForData(): void {
+    if (!this.setUnlessActive('starting')) {
       return;
     }
-    this.listening = true;
-    this.statusSignal.set('starting');
-    this.window.addEventListener('deviceorientation', this.handleEvent);
-    this.timeoutId = setTimeout(() => {
-      if (this.statusSignal() === 'starting') {
-        this.statusSignal.set('unavailable');
-      }
-    }, SENSOR_TIMEOUT_MS);
+    clearTimeout(this.timeoutId);
+    this.timeoutId = setTimeout(
+      () => this.setUnlessActive('unavailable'),
+      SENSOR_TIMEOUT_MS,
+    );
+  }
+
+  /** Data beats any permission or timeout verdict. */
+  private setUnlessActive(status: SensorStatus): boolean {
+    if (this.statusSignal() === 'active') {
+      return false;
+    }
+    this.statusSignal.set(status);
+    return true;
   }
 
   private api(): DeviceOrientationEventWithPermission | null {

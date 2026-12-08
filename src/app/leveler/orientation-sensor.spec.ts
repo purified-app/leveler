@@ -93,13 +93,31 @@ describe('OrientationSensor', () => {
     expect(listener).toHaveBeenCalledOnce();
   });
 
-  it('reports a denied permission', async () => {
+  it('only reports denied after an explicit request', async () => {
     const { win } = fakeWindow({
       requestPermission: () => Promise.resolve('denied'),
     });
     const sensor = createSensor(win);
+
     await sensor.connect(() => undefined);
+    expect(sensor.status()).toBe('needs-permission');
+
+    await sensor.requestPermission();
     expect(sensor.status()).toBe('denied');
+  });
+
+  it('becomes active when data arrives despite a failed silent request', async () => {
+    const { win, emit } = fakeWindow({
+      requestPermission: () => Promise.reject(new Error('NotAllowedError')),
+    });
+    const sensor = createSensor(win);
+    const listener = vi.fn();
+
+    await sensor.connect(listener);
+    emit(0, 0);
+
+    expect(sensor.status()).toBe('active');
+    expect(listener).toHaveBeenCalledOnce();
   });
 
   it('stops delivering samples after disconnect', async () => {

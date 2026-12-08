@@ -5,7 +5,9 @@ import {
   deviceTiltToScreen,
   displacement,
   formatAngle,
+  formatSlope,
   normalizeAngle,
+  slopeMmPerMetre,
   subtractTilt,
   tiltMagnitude,
   upVectorFromOrientation,
@@ -153,5 +155,19 @@ describe('formatAngle', () => {
   it('never shows negative zero', () => {
     expect(formatAngle(-0.04)).toBe('0.0');
     expect(formatAngle(-0)).toBe('0.0');
+  });
+});
+
+describe('slopeMmPerMetre', () => {
+  it('converts degrees to millimetres per metre', () => {
+    expect(slopeMmPerMetre(0)).toBe(0);
+    expect(slopeMmPerMetre(45)).toBeCloseTo(1000, 9);
+    expect(slopeMmPerMetre(1)).toBeCloseTo(17.455, 3);
+    expect(slopeMmPerMetre(-1)).toBeCloseTo(-17.455, 3);
+  });
+
+  it('formats without negative zero', () => {
+    expect(formatSlope(1)).toBe('17.5');
+    expect(formatSlope(-0.001)).toBe('0.0');
   });
 });

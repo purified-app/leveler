@@ -5,6 +5,7 @@ import {
   isValidCalibration,
   parseCalibration,
   serializeCalibration,
+  twoPointOffset,
 } from './calibration';
 
 describe('UpVectorFilter', () => {
@@ -82,5 +83,19 @@ describe('isValidCalibration', () => {
     expect(isValidCalibration({ x: 1.5, y: -2 })).toBe(true);
     expect(isValidCalibration({ x: 0, y: 85 })).toBe(false);
     expect(isValidCalibration({ x: Number.NaN, y: 0 })).toBe(false);
+  });
+});
+
+describe('twoPointOffset', () => {
+  it('cancels the surface tilt and keeps only the sensor bias', () => {
+    const bias = { x: 0.8, y: -0.3 };
+    const surface = { x: 2, y: 1.5 };
+    const first = { x: surface.x + bias.x, y: surface.y + bias.y };
+    // Turning the device 180° flips the sign of the surface tilt only.
+    const second = { x: -surface.x + bias.x, y: -surface.y + bias.y };
+
+    const offset = twoPointOffset(first, second);
+    expect(offset.x).toBeCloseTo(bias.x, 12);
+    expect(offset.y).toBeCloseTo(bias.y, 12);
   });
 });

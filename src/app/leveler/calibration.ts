@@ -134,3 +134,16 @@ function isReasonableOffset(value: unknown): value is number {
     Math.abs(value) <= MAX_CALIBRATION_OFFSET_DEG
   );
 }
+
+/**
+ * Sensor bias from two readings taken on the same spot, the second after
+ * turning the device 180° about the vertical axis.
+ *
+ * With a surface tilt `s` and a sensor bias `o`, the first reading is
+ * `s + o` and the second `-s + o`, so their mean is the bias alone. Unlike a
+ * single reading this does not require a perfectly level surface, which is
+ * exactly what the user usually does not have yet.
+ */
+export function twoPointOffset(first: Tilt, second: Tilt): Tilt {
+  return { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 };
+}

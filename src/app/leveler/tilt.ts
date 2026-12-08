@@ -143,3 +143,16 @@ export function formatAngle(angleDeg: number): string {
   const rounded = Math.round(angleDeg * 10) / 10;
   return (rounded === 0 ? 0 : rounded).toFixed(1);
 }
+
+/**
+ * Slope in millimetres per metre, the unit used on building sites
+ * (1° ≈ 17.5 mm/m).
+ */
+export function slopeMmPerMetre(angleDeg: number): number {
+  return Math.tan(angleDeg * DEG_TO_RAD) * 1000;
+}
+
+/** Formats a slope in mm/m with one decimal and without "-0.0". */
+export function formatSlope(angleDeg: number): string {
+  return formatAngle(slopeMmPerMetre(angleDeg));
+}

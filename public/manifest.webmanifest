@@ -1,13 +1,13 @@
 {
   "name": "Leveler App",
   "short_name": "Leveler",
-  "description": "A precise leveler app for your device.",
+  "description": "A precise digital bubble level for your phone.",
   "display": "standalone",
   "orientation": "portrait",
   "scope": "./",
   "start_url": "./",
-  "background_color": "#222",
-  "theme_color": "#222",
+  "background_color": "#222222",
+  "theme_color": "#222222",
   "icons": [
     {
       "src": "icons/icon-72x72.png",

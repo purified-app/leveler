@@ -1,0 +1,105 @@
+<h1 class="visually-hidden">Leveler</h1>
+
+<canvas
+  #levelCanvas
+  class="vials"
+  role="img"
+  [attr.aria-label]="canvasLabel()"
+></canvas>
+
+<dl class="readout" [class.inactive]="status() !== 'active'">
+  <div class="axis" [class.level]="xLevel()">
+    <dt>Left–right</dt>
+    <dd>
+      <span class="angle">{{ xAngle() }}°</span>
+      <span class="slope">{{ xSlope() }} mm/m</span>
+    </dd>
+  </div>
+  <div class="axis" [class.level]="yLevel()">
+    <dt>Top–bottom</dt>
+    <dd>
+      <span class="angle">{{ yAngle() }}°</span>
+      <span class="slope">{{ ySlope() }} mm/m</span>
+    </dd>
+  </div>
+</dl>
+
+<!-- Polite live region: only changes on state transitions, never per sample. -->
+<p class="status" role="status">
+  @switch (status()) {
+    @case ('starting') {
+      Waiting for the motion sensor…
+    }
+    @case ('needs-permission') {
+      Motion access is needed to measure tilt.
+    }
+    @case ('denied') {
+      Motion access was denied. Allow it in your browser settings and
+      reload the page.
+    }
+    @case ('unavailable') {
+      No motion sensor found. Open this page on a phone or tablet.
+    }
+    @case ('active') {
+      @switch (calibration().kind) {
+        @case ('measuring') {
+          Measuring – keep the device still…
+        }
+        @case ('await-turn') {
+          Turn the device 180° on the same spot, then tap “Continue”.
+        }
+        @default {
+          @switch (calibrationResult()) {
+            @case ('saved') {
+              Calibration saved.
+            }
+            @case ('rejected') {
+              Calibration failed: the surface must be roughly flat.
+            }
+            @case ('reset') {
+              Calibration reset.
+            }
+          }
+          <strong class="level-badge" [class.level]="isLevel()">
+            {{ isLevel() ? 'Level' : 'Not level' }}
+          </strong>
+        }
+      }
+    }
+  }
+</p>
+
+<div class="actions">
+  @if (status() === 'needs-permission') {
+    <button type="button" class="primary" (click)="enableSensor()">
+      Enable motion sensor
+    </button>
+  } @else {
+    @switch (calibration().kind) {
+      @case ('idle') {
+        <button
+          type="button"
+          class="primary"
+          [disabled]="status() !== 'active'"
+          (click)="calibrate()"
+        >
+          Calibrate
+        </button>
+        @if (isCalibrated()) {
+          <button type="button" (click)="resetCalibration()">
+            Reset calibration
+          </button>
+        }
+      }
+      @case ('measuring') {
+        <button type="button" (click)="cancelCalibration()">Cancel</button>
+      }
+      @case ('await-turn') {
+        <button type="button" class="primary" (click)="calibrate()">
+          Continue
+        </button>
+        <button type="button" (click)="cancelCalibration()">Cancel</button>
+      }
+    }
+  }
+</div>

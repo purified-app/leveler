@@ -1,484 +1,341 @@
 import {
-  AfterViewInit,
   ChangeDetectionStrategy,
   Component,
+  DOCUMENT,
+  DestroyRef,
   ElementRef,
-  HostListener,
+  afterNextRender,
+  computed,
+  inject,
+  signal,
   viewChild,
 } from '@angular/core';
+import {
+  CalibrationSampler,
+  UpVectorFilter,
+  isValidCalibration,
+  parseCalibration,
+  serializeCalibration,
+  twoPointOffset,
+} from '../../leveler/calibration';
+import {
+  OrientationSample,
+  OrientationSensor,
+} from '../../leveler/orientation-sensor';
+import {
+  DEFAULT_LAYOUT,
+  REFERENCE_SIZE,
+  drawBubbles,
+  drawStaticLayer,
+} from '../../leveler/renderer';
+import {
+  Tilt,
+  ZERO_TILT,
+  axisTiltFromUpVector,
+  deviceTiltToScreen,
+  formatAngle,
+  formatSlope,
+  subtractTilt,
+  tiltMagnitude,
+  upVectorFromOrientation,
+} from '../../leveler/tilt';
+
+export const CALIBRATION_STORAGE_KEY = 'leveler.calibration';
+
+/** Smoothing time constant; short enough to feel instant, long enough to calm jitter. */
+const FILTER_TIME_CONSTANT_MS = 120;
+/** Ignore the vibration from tapping the button, then average this long. */
+const CALIBRATION_SETTLE_MS = 400;
+const CALIBRATION_SAMPLE_MS = 1200;
+
+type CalibrationStep =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'measuring'; readonly first: Tilt | null }
+  | { readonly kind: 'await-turn'; readonly first: Tilt };
+
+type CalibrationResult = 'saved' | 'rejected' | 'reset' | null;
 
 @Component({
   selector: 'app-leveler',
-  template: `
-    <button (click)="calibrate()">Calibrate</button>
-    <canvas #levelCanvas style="aspect-ratio:1; width: 100%;"></canvas>
-    <div class="leveler-info">
-      <h3>γ (X-axis): {{ gamma.toFixed(1) }}°</h3>
-      <h3>β (Y-axis): {{ beta.toFixed(1) }}°</h3>
-    </div>
-  `,
+  templateUrl: './leveler.component.html',
   styleUrl: './leveler.component.css',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class LevelerComponent implements AfterViewInit {
-  readonly canvasRef =
+export class LevelerComponent {
+  private readonly sensor = inject(OrientationSensor);
+  private readonly document = inject(DOCUMENT);
+  private readonly window = this.document.defaultView;
+
+  private readonly canvasRef =
     viewChild.required<ElementRef<HTMLCanvasElement>>('levelCanvas');
-  private ctx!: CanvasRenderingContext2D;
-  beta = 0;
-  gamma = 0;
 
-  private betaOffset = 0;
-  private gammaOffset = 0;
+  protected readonly layout = DEFAULT_LAYOUT;
+  protected readonly status = this.sensor.status;
 
-  private readonly levelToleranceDegrees = 1.5;
-  private readonly referenceCanvasSize = 300;
+  /** Calibrated tilt in the screen frame, updated once per animation frame. */
+  protected readonly tilt = signal<Tilt>(ZERO_TILT);
+  private readonly offset = signal<Tilt>(ZERO_TILT);
+  protected readonly calibration = signal<CalibrationStep>({ kind: 'idle' });
+  protected readonly calibrationResult = signal<CalibrationResult>(null);
 
-  private readonly MAX_TILT_ANGLE_DEGREES = 90;
-  private readonly CIRCLE_BORDER_PADDING = 10;
-  private readonly CENTER_LINE_THICKNESS_FACTOR = 0.5;
+  protected readonly isCalibrated = computed(
+    () => this.offset().x !== 0 || this.offset().y !== 0,
+  );
+  protected readonly isLevel = computed(
+    () => tiltMagnitude(this.tilt()) <= this.layout.toleranceDeg,
+  );
+  protected readonly xAngle = computed(() => formatAngle(this.tilt().x));
+  protected readonly yAngle = computed(() => formatAngle(this.tilt().y));
+  protected readonly xSlope = computed(() => formatSlope(this.tilt().x));
+  protected readonly ySlope = computed(() => formatSlope(this.tilt().y));
+  protected readonly xLevel = computed(
+    () => Math.abs(this.tilt().x) <= this.layout.toleranceDeg,
+  );
+  protected readonly yLevel = computed(
+    () => Math.abs(this.tilt().y) <= this.layout.toleranceDeg,
+  );
 
-  private readonly levelerConfigs = [
-    {
-      type: 'circle',
-      refX: 10,
-      refY: 10,
-      refSize: 220,
-      refBubbleRadius: 12,
-      refZeroCirclePadding: 3,
-      refBullseyeRadius: 2,
-      associatedAxis: 'both',
-      lineColor: 'lightgrey',
-      bubbleColorLevel: 'green',
-      bubbleColorNotLevel: 'red',
-      lineThickness: 1.5,
-    },
-    {
-      type: 'verticalBar',
-      refX: 250,
-      refY: 10,
-      refWidth: 30,
-      refHeight: 220,
-      refBubbleRadius: 12,
-      refZeroLinePadding: 3,
-      refLineShorten: 8,
-      associatedAxis: 'beta',
-      lineColor: 'lightgrey',
-      bubbleColorLevel: 'green',
-      bubbleColorNotLevel: 'red',
-      lineThickness: 1.5,
-    },
-    {
-      type: 'horizontalBar',
-      refX: 10,
-      refY: 250,
-      refWidth: 220,
-      refHeight: 30,
-      refBubbleRadius: 12,
-      refZeroLinePadding: 3,
-      refLineShorten: 8,
-      associatedAxis: 'gamma',
-      lineColor: 'lightgrey',
-      bubbleColorLevel: 'green',
-      bubbleColorNotLevel: 'red',
-      lineThickness: 1.5,
-    },
-  ];
+  private readonly filter = new UpVectorFilter(FILTER_TIME_CONSTANT_MS);
+  private sampler: CalibrationSampler | null = null;
+  /** Latest uncalibrated tilt in the device frame. */
+  private deviceTilt: Tilt = ZERO_TILT;
 
-  async ngAfterViewInit() {
-    await this.grantAccess();
-    this.ctx = this.canvasRef().nativeElement.getContext('2d')!;
-    this.setCanvasDimensions();
+  private ctx: CanvasRenderingContext2D | null = null;
+  private staticLayer: HTMLCanvasElement | null = null;
+  private pixelScale = 1;
+  private frameRequest: number | null = null;
+  private wakeLock: WakeLockSentinel | null = null;
+  private wakeLockBlocked = false;
+  private destroyed = false;
 
-    this.drawLeveler(0, 0);
+  constructor() {
+    this.offset.set(this.loadCalibration());
+
+    const destroyRef = inject(DestroyRef);
+    afterNextRender(() => {
+      const canvas = this.canvasRef().nativeElement;
+      this.ctx = canvas.getContext('2d');
+      const resizeObserver = new ResizeObserver(() => this.resize());
+      resizeObserver.observe(canvas);
+      this.resize();
+
+      void this.sensor.connect((sample) => this.onSample(sample));
+
+      const onVisibility = () => {
+        this.wakeLockBlocked = false;
+        void this.updateWakeLock();
+      };
+      this.document.addEventListener('visibilitychange', onVisibility);
+
+      destroyRef.onDestroy(() => {
+        this.destroyed = true;
+        resizeObserver.disconnect();
+        this.sensor.disconnect();
+        this.document.removeEventListener('visibilitychange', onVisibility);
+        if (this.frameRequest !== null) {
+          cancelAnimationFrame(this.frameRequest);
+        }
+        void this.wakeLock?.release().catch(() => undefined);
+        this.wakeLock = null;
+      });
+    });
   }
 
-  @HostListener('window:resize')
-  onResize() {
-    this.setCanvasDimensions();
-    this.drawLeveler(this.gamma, this.beta);
+  protected async enableSensor(): Promise<void> {
+    await this.sensor.requestPermission();
   }
 
-  private setCanvasDimensions() {
-    const canvas = this.canvasRef().nativeElement;
-    const displayWidth = canvas.offsetWidth;
-    canvas.width = displayWidth;
-    canvas.height = displayWidth;
+  /** Starts (or continues) the two-step calibration. */
+  protected calibrate(): void {
+    const step = this.calibration();
+    if (step.kind === 'measuring') {
+      return;
+    }
+    this.calibrationResult.set(null);
+    this.sampler = new CalibrationSampler(
+      CALIBRATION_SETTLE_MS,
+      CALIBRATION_SAMPLE_MS,
+    );
+    this.calibration.set({
+      kind: 'measuring',
+      first: step.kind === 'await-turn' ? step.first : null,
+    });
   }
 
-  @HostListener('window:deviceorientation', ['$event'])
-  onDeviceOrientation(event: DeviceOrientationEvent) {
-    if (event.beta !== null && event.gamma !== null) {
-      this.beta = event.beta - this.betaOffset;
-      this.gamma = event.gamma - this.gammaOffset;
-      this.drawLeveler(this.gamma, this.beta);
+  protected cancelCalibration(): void {
+    this.sampler = null;
+    this.calibration.set({ kind: 'idle' });
+  }
+
+  protected resetCalibration(): void {
+    this.cancelCalibration();
+    this.offset.set(ZERO_TILT);
+    this.storeCalibration(null);
+    this.calibrationResult.set('reset');
+    this.publish();
+  }
+
+  private onSample(sample: OrientationSample): void {
+    const up = this.filter.update(
+      upVectorFromOrientation(sample.beta, sample.gamma),
+      sample.timestamp,
+    );
+    this.deviceTilt = axisTiltFromUpVector(up);
+
+    if (this.sampler) {
+      const average = this.sampler.add(this.deviceTilt, sample.timestamp);
+      if (average) {
+        this.finishMeasurement(average);
+      }
+    }
+
+    if (this.frameRequest === null) {
+      this.frameRequest = requestAnimationFrame(() => {
+        this.frameRequest = null;
+        this.publish();
+      });
+    }
+    if (this.wakeLock === null) {
+      void this.updateWakeLock();
     }
   }
 
-  async grantAccess() {
-    const { requestPermission } = DeviceOrientationEvent as any;
-    if (typeof requestPermission === 'function') {
-      try {
-        await requestPermission();
-      } catch (error: any) {}
+  private finishMeasurement(average: Tilt): void {
+    this.sampler = null;
+    const step = this.calibration();
+    if (step.kind !== 'measuring') {
+      return;
     }
+    if (step.first === null) {
+      this.calibration.set({ kind: 'await-turn', first: average });
+      return;
+    }
+    this.calibration.set({ kind: 'idle' });
+    const offset = twoPointOffset(step.first, average);
+    if (!isValidCalibration(offset)) {
+      this.calibrationResult.set('rejected');
+      return;
+    }
+    this.offset.set(offset);
+    this.storeCalibration(offset);
+    this.calibrationResult.set('saved');
   }
 
-  calibrate() {
-    this.grantAccess();
-    this.betaOffset = this.beta;
-    this.gammaOffset = this.gamma;
-    this.drawLeveler(0, 0);
+  /** Pushes the latest reading to the template and the canvas. */
+  private publish(): void {
+    const calibrated = subtractTilt(this.deviceTilt, this.offset());
+    const tilt = deviceTiltToScreen(calibrated, this.screenAngle());
+    this.tilt.set(tilt);
+    this.draw(tilt);
   }
 
-  private drawLeveler(gamma: number, beta: number) {
+  private resize(): void {
     const canvas = this.canvasRef().nativeElement;
+    const cssSize = canvas.clientWidth;
+    if (!this.ctx || cssSize === 0) {
+      return;
+    }
+    // Render at device resolution; the old canvas was blurry on HiDPI screens.
+    const dpr = this.window?.devicePixelRatio ?? 1;
+    const pixels = Math.round(cssSize * dpr);
+    canvas.width = pixels;
+    canvas.height = pixels;
+    this.pixelScale = pixels / REFERENCE_SIZE;
+
+    const layer = this.document.createElement('canvas');
+    layer.width = pixels;
+    layer.height = pixels;
+    const layerCtx = layer.getContext('2d');
+    if (layerCtx) {
+      layerCtx.setTransform(this.pixelScale, 0, 0, this.pixelScale, 0, 0);
+      drawStaticLayer(layerCtx, this.layout);
+      this.staticLayer = layer;
+    }
+    this.draw(this.tilt());
+  }
+
+  private draw(tilt: Tilt): void {
     const ctx = this.ctx;
-    const currentWidth = canvas.width;
-
-    const scaleFactor = currentWidth / this.referenceCanvasSize;
-
-    ctx.clearRect(0, 0, currentWidth, currentWidth);
-    ctx.fillStyle = '#212121';
-    ctx.fillRect(0, 0, currentWidth, currentWidth);
-
-    ctx.save();
-    ctx.scale(scaleFactor, scaleFactor);
-
-    for (const config of this.levelerConfigs) {
-      let isLevelForThisLeveler = false;
-      if (config.associatedAxis === 'both') {
-        isLevelForThisLeveler =
-          Math.abs(beta) < this.levelToleranceDegrees &&
-          Math.abs(gamma) < this.levelToleranceDegrees;
-      } else if (config.associatedAxis === 'beta') {
-        isLevelForThisLeveler = Math.abs(beta) < this.levelToleranceDegrees;
-      } else if (config.associatedAxis === 'gamma') {
-        isLevelForThisLeveler = Math.abs(gamma) < this.levelToleranceDegrees;
-      }
-
-      if (config.type === 'circle') {
-        this._drawCircleLeveler(
-          ctx,
-          config,
-          gamma,
-          beta,
-          isLevelForThisLeveler
-        );
-      } else if (config.type === 'verticalBar') {
-        this._drawVerticalBarLeveler(ctx, config, beta, isLevelForThisLeveler);
-      } else if (config.type === 'horizontalBar') {
-        this._drawHorizontalBarLeveler(
-          ctx,
-          config,
-          gamma,
-          isLevelForThisLeveler
-        );
-      }
+    if (!ctx || !this.staticLayer) {
+      return;
     }
-
-    ctx.restore();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(this.staticLayer, 0, 0);
+    ctx.setTransform(this.pixelScale, 0, 0, this.pixelScale, 0, 0);
+    drawBubbles(ctx, this.layout, tilt);
   }
 
-  private _drawCircleLeveler(
-    ctx: CanvasRenderingContext2D,
-    config: any,
-    gamma: number,
-    beta: number,
-    isLevelForThisLeveler: boolean
-  ) {
-    const x = config.refX;
-    const y = config.refY;
-    const width = config.refSize;
-    const height = config.refSize;
-    const bubbleRadius = config.refBubbleRadius;
+  private screenAngle(): number {
+    const win = this.window as (Window & { orientation?: number }) | null;
+    return win?.screen?.orientation?.angle ?? win?.orientation ?? 0;
+  }
 
-    const mainCenterX = x + width / 2;
-    const mainCenterY = y + height / 2;
-    const mainRadius = config.refSize / 2 - this.CIRCLE_BORDER_PADDING;
+  /** Keeps the screen on while measuring; re-acquired when the tab returns. */
+  private async updateWakeLock(): Promise<void> {
+    const navigator = this.window?.navigator;
+    if (
+      !navigator ||
+      !('wakeLock' in navigator) ||
+      this.wakeLock ||
+      this.wakeLockBlocked ||
+      this.destroyed ||
+      this.document.visibilityState !== 'visible' ||
+      this.status() !== 'active'
+    ) {
+      return;
+    }
+    // Block further attempts until this one settles (samples arrive at 60 Hz).
+    this.wakeLockBlocked = true;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (this.destroyed) {
+        await sentinel.release();
+        return;
+      }
+      this.wakeLock = sentinel;
+      sentinel.addEventListener('release', () => {
+        this.wakeLock = null;
+      });
+      this.wakeLockBlocked = false;
+    } catch {
+      // Not allowed (e.g. battery saver). Stay blocked until the page is
+      // hidden and shown again.
+    }
+  }
 
-    ctx.beginPath();
-    ctx.arc(mainCenterX, mainCenterY, config.refSize / 2, 0, 2 * Math.PI);
-
-    const trackRadialGradient = ctx.createRadialGradient(
-      mainCenterX,
-      mainCenterY,
-      (config.refSize / 2) * 0.1,
-      mainCenterX,
-      mainCenterY,
-      config.refSize / 2
-    );
-    trackRadialGradient.addColorStop(0, 'yellow');
-    trackRadialGradient.addColorStop(1, 'green');
-    ctx.fillStyle = trackRadialGradient;
-    ctx.fill();
-
-    ctx.beginPath();
-    ctx.arc(mainCenterX, mainCenterY, mainRadius, 0, 2 * Math.PI);
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness * this.CENTER_LINE_THICKNESS_FACTOR;
-    ctx.moveTo(mainCenterX, mainCenterY - mainRadius);
-    ctx.lineTo(mainCenterX, mainCenterY + mainRadius);
-    ctx.moveTo(mainCenterX - mainRadius, mainCenterY);
-    ctx.lineTo(mainCenterX + mainRadius, mainCenterY);
-    ctx.stroke();
-
-    const levelTolerancePixelRadius =
-      (this.levelToleranceDegrees / this.MAX_TILT_ANGLE_DEGREES) * mainRadius;
-    const zeroAreaCircleRadius =
-      levelTolerancePixelRadius + bubbleRadius + config.refZeroCirclePadding;
-    ctx.beginPath();
-    ctx.arc(mainCenterX, mainCenterY, zeroAreaCircleRadius, 0, 2 * Math.PI);
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-    ctx.stroke();
-
-    const bullseyeRadius = config.refBullseyeRadius;
-    ctx.beginPath();
-    ctx.arc(mainCenterX, mainCenterY, bullseyeRadius, 0, 2 * Math.PI);
-    ctx.fillStyle = config.lineColor;
-    ctx.fill();
-
-    const bubbleMainX =
-      mainCenterX - (gamma / this.MAX_TILT_ANGLE_DEGREES) * mainRadius;
-    const bubbleMainY =
-      mainCenterY - (beta / this.MAX_TILT_ANGLE_DEGREES) * mainRadius;
-
-    const distFromCenter = Math.sqrt(
-      (bubbleMainX - mainCenterX) ** 2 + (bubbleMainY - mainCenterY) ** 2
-    );
-    let finalBubbleMainX = bubbleMainX;
-    let finalBubbleMainY = bubbleMainY;
-    if (distFromCenter > mainRadius - bubbleRadius) {
-      const angle = Math.atan2(
-        bubbleMainY - mainCenterY,
-        bubbleMainX - mainCenterX
+  private loadCalibration(): Tilt {
+    try {
+      return (
+        parseCalibration(
+          this.window?.localStorage.getItem(CALIBRATION_STORAGE_KEY) ?? null,
+        ) ?? ZERO_TILT
       );
-      finalBubbleMainX =
-        mainCenterX + (mainRadius - bubbleRadius) * Math.cos(angle);
-      finalBubbleMainY =
-        mainCenterY + (mainRadius - bubbleRadius) * Math.sin(angle);
+    } catch {
+      return ZERO_TILT;
     }
-
-    ctx.beginPath();
-    ctx.arc(finalBubbleMainX, finalBubbleMainY, bubbleRadius, 0, 2 * Math.PI);
-
-    const gradient = ctx.createRadialGradient(
-      finalBubbleMainX - bubbleRadius * 0.3,
-      finalBubbleMainY - bubbleRadius * 0.3,
-      bubbleRadius * 0.1,
-      finalBubbleMainX,
-      finalBubbleMainY,
-      bubbleRadius
-    );
-    gradient.addColorStop(0, 'rgba(255, 255, 255, 0.7)');
-    gradient.addColorStop(
-      0.5,
-      isLevelForThisLeveler
-        ? config.bubbleColorLevel
-        : config.bubbleColorNotLevel
-    );
-    gradient.addColorStop(
-      1,
-      isLevelForThisLeveler
-        ? config.bubbleColorLevel
-        : config.bubbleColorNotLevel
-    );
-
-    ctx.fillStyle = gradient;
-    ctx.fill();
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-    ctx.stroke();
   }
 
-  private _drawVerticalBarLeveler(
-    ctx: CanvasRenderingContext2D,
-    config: any,
-    beta: number,
-    isLevelForThisLeveler: boolean
-  ) {
-    const x = config.refX;
-    const y = config.refY;
-    const width = config.refWidth;
-    const height = config.refHeight;
-    const bubbleRadius = config.refBubbleRadius;
-
-    const trackLinearGradientVertical = ctx.createLinearGradient(
-      x + width / 2,
-      y,
-      x + width / 2,
-      y + height
-    );
-    trackLinearGradientVertical.addColorStop(0, 'green');
-    trackLinearGradientVertical.addColorStop(0.5, 'yellow');
-    trackLinearGradientVertical.addColorStop(1, 'green');
-    ctx.fillStyle = trackLinearGradientVertical;
-    ctx.fillRect(x, y, width, height);
-
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-    ctx.strokeRect(x, y, width, height);
-
-    ctx.beginPath();
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness * this.CENTER_LINE_THICKNESS_FACTOR;
-    ctx.moveTo(x + width / 2, y);
-    ctx.lineTo(x + width / 2, y + height);
-    ctx.stroke();
-
-    const zeroLineGap = bubbleRadius + config.refZeroLinePadding;
-    const lineLength = width - config.refLineShorten;
-    const lineXStart = x + (width - lineLength) / 2;
-
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-
-    ctx.beginPath();
-    ctx.moveTo(lineXStart, y + height / 2 - zeroLineGap);
-    ctx.lineTo(lineXStart + lineLength, y + height / 2 - zeroLineGap);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(lineXStart, y + height / 2 + zeroLineGap);
-    ctx.lineTo(lineXStart + lineLength, y + height / 2 + zeroLineGap);
-    ctx.stroke();
-
-    const bubbleVertY =
-      y +
-      height / 2 -
-      (beta / this.MAX_TILT_ANGLE_DEGREES) * (height / 2 - bubbleRadius);
-    const finalBubbleVertY = Math.min(
-      Math.max(bubbleVertY, y + bubbleRadius),
-      y + height - bubbleRadius
-    );
-
-    ctx.beginPath();
-    ctx.arc(x + width / 2, finalBubbleVertY, bubbleRadius, 0, 2 * Math.PI);
-
-    const gradient = ctx.createRadialGradient(
-      x + width / 2 - bubbleRadius * 0.3,
-      finalBubbleVertY - bubbleRadius * 0.3,
-      bubbleRadius * 0.1,
-      x + width / 2,
-      finalBubbleVertY,
-      bubbleRadius
-    );
-    gradient.addColorStop(0, 'rgba(255, 255, 255, 0.7)');
-    gradient.addColorStop(
-      0.5,
-      isLevelForThisLeveler
-        ? config.bubbleColorLevel
-        : config.bubbleColorNotLevel
-    );
-    gradient.addColorStop(
-      1,
-      isLevelForThisLeveler
-        ? config.bubbleColorLevel
-        : config.bubbleColorNotLevel
-    );
-
-    ctx.fillStyle = gradient;
-    ctx.fill();
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-    ctx.stroke();
+  private storeCalibration(offset: Tilt | null): void {
+    try {
+      if (offset) {
+        this.window?.localStorage.setItem(
+          CALIBRATION_STORAGE_KEY,
+          serializeCalibration(offset),
+        );
+      } else {
+        this.window?.localStorage.removeItem(CALIBRATION_STORAGE_KEY);
+      }
+    } catch {
+      // Storage can be unavailable (private mode); calibration still applies
+      // for this session.
+    }
   }
 
-  private _drawHorizontalBarLeveler(
-    ctx: CanvasRenderingContext2D,
-    config: any,
-    gamma: number,
-    isLevelForThisLeveler: boolean
-  ) {
-    const x = config.refX;
-    const y = config.refY;
-    const width = config.refWidth;
-    const height = config.refHeight;
-    const bubbleRadius = config.refBubbleRadius;
-
-    const trackLinearGradientHorizontal = ctx.createLinearGradient(
-      x,
-      y + height / 2,
-      x + width,
-      y + height / 2
-    );
-    trackLinearGradientHorizontal.addColorStop(0, 'green');
-    trackLinearGradientHorizontal.addColorStop(0.5, 'yellow');
-    trackLinearGradientHorizontal.addColorStop(1, 'green');
-    ctx.fillStyle = trackLinearGradientHorizontal;
-    ctx.fillRect(x, y, width, height);
-
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-    ctx.strokeRect(x, y, width, height);
-
-    ctx.beginPath();
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness * this.CENTER_LINE_THICKNESS_FACTOR;
-    ctx.moveTo(x, y + height / 2);
-    ctx.lineTo(x + width, y + height / 2);
-    ctx.stroke();
-
-    const zeroLineGapHorz = bubbleRadius + config.refZeroLinePadding;
-    const lineHeight = height - config.refLineShorten;
-    const lineYStart = y + (height - lineHeight) / 2;
-
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-
-    ctx.beginPath();
-    ctx.moveTo(x + width / 2 - zeroLineGapHorz, lineYStart);
-    ctx.lineTo(x + width / 2 - zeroLineGapHorz, lineYStart + lineHeight);
-    ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(x + width / 2 + zeroLineGapHorz, lineYStart);
-    ctx.lineTo(x + width / 2 + zeroLineGapHorz, lineYStart + lineHeight);
-    ctx.stroke();
-
-    const bubbleHorzX =
-      x +
-      width / 2 -
-      (gamma / this.MAX_TILT_ANGLE_DEGREES) * (width / 2 - bubbleRadius);
-    const finalBubbleHorzX = Math.min(
-      Math.max(bubbleHorzX, x + bubbleRadius),
-      x + width - bubbleRadius
-    );
-
-    ctx.beginPath();
-    ctx.arc(finalBubbleHorzX, y + height / 2, bubbleRadius, 0, 2 * Math.PI);
-
-    const gradient = ctx.createRadialGradient(
-      finalBubbleHorzX - bubbleRadius * 0.3,
-      y + height / 2 - bubbleRadius * 0.3,
-      bubbleRadius * 0.1,
-      finalBubbleHorzX,
-      y + height / 2,
-      bubbleRadius
-    );
-    gradient.addColorStop(0, 'rgba(255, 255, 255, 0.7)');
-    gradient.addColorStop(
-      0.5,
-      isLevelForThisLeveler
-        ? config.bubbleColorLevel
-        : config.bubbleColorNotLevel
-    );
-    gradient.addColorStop(
-      1,
-      isLevelForThisLeveler
-        ? config.bubbleColorLevel
-        : config.bubbleColorNotLevel
-    );
-
-    ctx.fillStyle = gradient;
-    ctx.fill();
-    ctx.strokeStyle = config.lineColor;
-    ctx.lineWidth = config.lineThickness;
-    ctx.stroke();
-  }
+  /** Text alternative for the canvas. */
+  protected readonly canvasLabel = computed(
+    () =>
+      `Bubble level. Left–right ${this.xAngle()} degrees, ` +
+      `top–bottom ${this.yAngle()} degrees. ` +
+      (this.isLevel() ? 'Level.' : 'Not level.'),
+  );
 }

@@ -16,15 +16,19 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20" # Use a stable Node.js version, e.g., '18', '20', or '22'
+          # Angular 22 requires Node ^22.22.3 || ^24.15.0.
+          node-version-file: .nvmrc
+          cache: npm
 
       - name: Install dependencies
-        run: npm install
+        # Reproducible install from package-lock.json.
+        run: npm ci
+
+      - name: Test
+        run: npm test
 
       - name: Build Angular app
-        # --- FIX HERE: Use npx to execute the local ng command ---
         run: npx ng build --configuration production --base-href /
-        # --------------------------------------------------------
 
       - name: Create CNAME file
         # Assumes your build output is in 'dist' folder
